@@ -59,6 +59,25 @@ def test_exit_resume_and_modes():
         == ["new", "continue", "picker", "resume:abc", "resume:xyz", "picker"]
 
 
+def test_start_flags():
+    """The flags of the command a student pastes: the ones the run loop applies, and the command's own first message."""
+    new = ["-n", "0a Get your copy running", "--model", "claude-opus-5-5", "--effort", "medium", "--setting-sources",
+           "user", "--settings", ".workbench/0a.json", "--append-system-prompt-file", ".workbench/0a.md",
+           "--plugin-dir", ".workbench/plugin", "Start step 0a."]
+    assert terminal.start_flags(new) == {
+        "name": "0a Get your copy running", "model": "claude-opus-5-5", "effort": "medium",
+        "setting-sources": ["user"], "settings": ".workbench/0a.json",
+        "append-system-prompt-file": ".workbench/0a.md", "plugin-dir": [".workbench/plugin"],
+        "prompt": "Start step 0a."}
+    back = ["--resume", "0f8fad5b-d9cb-469f-a165-70867728950e", "--model=claude-opus-5-5", "--plugin-dir", "a",
+            "--plugin-dir", "b", "--setting-sources", "user,project"]
+    assert terminal.start_flags(back) == {"model": "claude-opus-5-5", "plugin-dir": ["a", "b"],
+                                          "setting-sources": ["user", "project"]}  # the id is no first message
+    assert terminal.start_mode(back) == "resume:0f8fad5b-d9cb-469f-a165-70867728950e"
+    assert terminal.start_flags([]) == {} and terminal.start_flags(["hello there"]) == {"prompt": "hello there"}
+    assert terminal.start_flags(["--verbose", "--model"]) == {}  # a flag left without its value sets nothing
+
+
 def test_picker():
     sessions = [{"id": "old", "first": "hi", "messages": 4, "last": 1000.0},
                 {"id": "new", "first": "/setup", "messages": 14, "last": 1600.0}]
@@ -88,6 +107,14 @@ def test_stand_in(tmp_path):
     assert terminal.take_start(folder) is None  # read once
     bad = subprocess.run(["claude", "update"], env=env, capture_output=True, text=True)
     assert bad.returncode == 1 and "not available" in bad.stderr
+    # a start whose settings or brief file is missing ends as the CLI's does, and starts nothing
+    for flag, said in (("--settings", "Settings file not found: nope"),
+                       ("--append-system-prompt-file", "Append system prompt file not found: nope")):
+        bad = subprocess.run(["claude", flag, "nope", "hi"], env=env, cwd=tmp_path, capture_output=True, text=True)
+        assert bad.returncode == 1 and said in bad.stderr and terminal.take_start(folder) is None
+    (tmp_path / "s.json").write_text("{}")
+    ok = subprocess.run(["claude", "--settings", "s.json", "hi"], env=env, cwd=tmp_path, capture_output=True, text=True)
+    assert ok.returncode == 0 and terminal.take_start(folder)["args"] == ["--settings", "s.json", "hi"]
 
 
 def test_local_github(tmp_path):

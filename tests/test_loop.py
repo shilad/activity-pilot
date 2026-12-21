@@ -352,3 +352,136 @@ def test_key_table_sets_rubric_budget_and_turns(tmp_path):
         f.write('\n[personas."x*"]\ncolour = "red"\n')
     with pytest.raises(run.ConfigError, match="may set only"):
         run.load_config(course)
+
+
+QUOTE_WRITEUP = """# Write-up
+
+Type each answer after the `>` under its question.
+
+# Part 0: Set up
+
+## 0a. Get your copy running
+
+Which command did you run?
+
+>
+
+## 0b. Ask the model
+
+What did it say?
+
+>
+"""
+QUOTE_READER = '''import re
+
+
+def slots(text):
+    """One slot for each `>` answer line, named by its step heading; blank while nothing follows the `>`."""
+    part, step, out = None, None, []
+    for line in text.splitlines():
+        if m := re.match(r"# Part (\\d+)", line):
+            part = int(m.group(1))
+        elif m := re.match(r"## (\\w+)\\.", line):
+            step = m.group(1)
+        elif line.startswith(">") and part is not None:
+            out.append({"label": step, "part": part, "blank": not line[1:].strip()})
+    return out
+'''
+
+
+def _step_assignment(tmp_path) -> Path:
+    """An assignment in the shape of a homework with a page: the student starts every step's Claude Code session
+    from the terminal with a command that names the step's settings and brief, and the writeup holds each answer
+    on a quoted line, which the assignment's own reader finds."""
+    course = _assignment(tmp_path)
+    tpl = course / "tpl"
+    (tpl / ".mcp.json").unlink()
+    (tpl / "WRITEUP.md").write_text(QUOTE_WRITEUP)
+    (tpl / ".steps").mkdir()
+    for label in ("0a", "0b"):
+        (tpl / ".steps" / f"{label}.md").write_text(f"You are tutoring step {label}.\n")
+        (tpl / ".steps" / f"{label}.json").write_text(json.dumps({"permissions": {"allow": [f"Bash(echo {label})"]}}))
+    for args in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "steps"]):
+        subprocess.run(["git", "-C", str(tpl), *args], check=True)
+    (course / "slots.py").write_text(QUOTE_READER)
+    toml = (course / "pilot.toml").read_text().replace('approve_servers = ["colab"]\n', "")
+    (course / "pilot.toml").write_text(toml + 'start_at_terminal = true\nslots = "slots.py"\n'
+                                              'tutor_model = "from-pilot-toml"\n')
+    return course
+
+
+def test_a_run_that_starts_at_the_terminal(tmp_path):
+    """start_at_terminal: no Claude Code is open until the student types the step's command, whose flags and first
+    message set up the session. A later command resumes that conversation by its id with another step's flags. The
+    assignment's own reader (slots) says which answers are filled."""
+    cfg = run.load_config(_step_assignment(tmp_path))
+    FakeTutor.made = []
+
+    def command(label, resume=""):
+        return (f"claude {resume}-n '{label} A step' --model step-model --effort medium --setting-sources user "
+                f"--settings .steps/{label}.json --append-system-prompt-file .steps/{label}.md --plugin-dir .steps "
+                f"'Start step {label}.'")
+
+    def script(prompt, st):
+        if prompt.startswith("You are at your terminal's prompt"):
+            return [("bash", command("0a")), ("say", "this text is typed nowhere")]
+        if "Tutor reply to: Start step 0a." in prompt:
+            fill = "awk '!done && /^>$/ {print \"> uv sync\"; done = 1; next} {print}' WRITEUP.md > w.tmp"
+            return [("bash", fill + " && mv w.tmp WRITEUP.md"), ("say", "/exit")]
+        if "Claude Code has closed" in prompt:
+            return [("bash", command("0b", resume=f"--resume {FakeTutor.made[0].sid} "))]
+        return [("say", "thanks\n(leaves)")]
+
+    out = run.run_one(cfg, "jordan", tutor=FakeTutor, student=lambda env, tools, cwd: ScriptedStudent(
+        script, env=env, tools=tools, cwd=cwd))
+    data = json.loads((out / "run.json").read_text())
+    assert data["ended_by"] == "left", data["error"]
+    first, second = FakeTutor.made
+    o = first.opts
+    assert (o.model, o.effort, o.setting_sources, o.settings) == ("step-model", "medium", ["user"], ".steps/0a.json")
+    assert o.system_prompt == {"type": "preset", "preset": "claude_code", "append": "You are tutoring step 0a.\n"}
+    assert o.plugins == [{"type": "local", "path": ".steps"}] and o.extra_args == {"name": "0a A step"}
+    assert o.resume is None and o.cwd == data["repo"]
+    assert second.opts.resume == first.sid and second.opts.settings == ".steps/0b.json"
+    assert second.opts.system_prompt["append"] == "You are tutoring step 0b.\n"
+    turns = facts.load_turns(out)
+    assert [(t["actor"], t.get("kind", "message")) for t in turns] == [
+        ("student", "terminal"), ("tutor", "message"), ("student", "message"), ("student", "terminal"),
+        ("tutor", "message"), ("student", "message"), ("tutor", "message")]
+    assert turns[0]["event"]["mode"] == "new" and turns[3]["event"]["mode"] == f"resume:{first.sid}"
+    sent = [t["text"] for t in turns if t["actor"] == "tutor"]
+    assert sent[0] == "Tutor reply to: Start step 0a." and sent[1] == "Tutor reply to: Start step 0b."
+    assert turns[2]["slots"] == {"total": 2, "blank": 1, "filled_this_turn": ["0a"]}  # read by slots.py
+    parts = facts.summarize(out, cfg)["parts"]
+    assert parts == [{"part": 0, "first_exchange": turns[2]["exchange"], "slots_filled": 1, "slots_total": 2}]
+
+
+def test_start_at_terminal_and_slots_are_checked(tmp_path):
+    course = _step_assignment(tmp_path)
+    toml = (course / "pilot.toml").read_text()
+    (course / "pilot.toml").write_text(toml.replace("restarts = true\n", ""))
+    with pytest.raises(run.ConfigError, match="start_at_terminal needs restarts"):
+        run.load_config(course)
+    (course / "pilot.toml").write_text(toml.replace('"slots.py"', '"missing.py"'))
+    with pytest.raises(run.ConfigError, match="slots reader .* does not exist"):
+        run.load_config(course)
+    (course / "pilot.toml").write_text(toml)
+    (course / "slots.py").write_text("def slots(text):\n    return []\n")
+    facts._reader.cache_clear()
+    with pytest.raises(run.ConfigError, match="has no slot that slots.py reads"):
+        run.load_config(course)
+
+
+def test_the_commands_settings_join_the_sandbox(tmp_path):
+    """With the tutor's sandbox on, the settings file a start command names is merged with the sandbox's settings:
+    both permission lists survive."""
+    (tmp_path / "step.json").write_text(json.dumps({"permissions": {"allow": ["Bash(ls)"], "deny": ["Read(./.env)"]},
+                                                    "hooks": {"PreToolUse": []}}))
+    sandbox = {"sandbox": {"enabled": True}, "permissions": {"deny": ["Read(//other/**)"]}}
+    sb = {"config_dirs": {"tutor": tmp_path / "a"}, "repo": tmp_path, "workspace": tmp_path, "sandbox": sandbox}
+    cfg = run.load_config(_assignment(tmp_path))
+    opts = run.options(cfg, sb, {}, "tutor", None, None, start={"settings": "step.json"})
+    assert json.loads(opts.settings) == {
+        "permissions": {"allow": ["Bash(ls)"], "deny": ["Read(./.env)", "Read(//other/**)"]},
+        "hooks": {"PreToolUse": []}, "sandbox": {"enabled": True}}
+    assert json.loads(run.options(cfg, sb, {}, "tutor", None, None).settings) == sandbox  # no command: as before

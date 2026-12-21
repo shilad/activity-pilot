@@ -1,10 +1,14 @@
 """Measure a run from its records (RECORDS.md): WRITEUP slots, the transcript block for an actor turn, facts.json,
 the report table over every run, and blank calibration sheets. Standard library only. `cfg` is read by attribute:
-runs_dir, writeup, slot_marker, part_heading, fixed_minutes, template."""
+runs_dir, writeup, slot_marker, part_heading, fixed_minutes, template, and slots with assignment_dir."""
+import functools
+import hashlib
+import importlib.util
 import itertools
 import json
 import os
 import re
+import sys
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -94,6 +98,28 @@ def slots(text: str, marker: str, part_heading: str, slot_heading: str = "") -> 
             value = " ".join(below)
         out.append({"label": label, "part": part, "blank": value in (marker, "")})
     return out
+
+
+@functools.lru_cache(maxsize=None)
+def _reader(path: str):
+    """The assignment's own writeup reader, imported once from its file (it may import its neighbours)."""
+    spec = importlib.util.spec_from_file_location("pilot_slots_" + hashlib.sha256(path.encode()).hexdigest()[:8], path)
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(Path(path).parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(Path(path).parent))
+    return module
+
+
+def read_slots(cfg, text: str) -> list[dict]:
+    """The writeup's slots. With `slots` in pilot.toml they come from the assignment's own reader: that Python
+    file's `slots(text)`, which returns the same list of {"label", "part", "blank"} as slots() above. Use it for a
+    writeup whose answers slots() cannot find, such as answers on quoted lines or in table cells."""
+    if name := getattr(cfg, "slots", ""):
+        return list(_reader(str(Path(cfg.assignment_dir) / name)).slots(text))
+    return slots(text, cfg.slot_marker, cfg.part_heading, getattr(cfg, "slot_heading", ""))
 
 
 def _text(path) -> str | None:
@@ -223,7 +249,7 @@ def _parts(turns, run, cfg) -> list[dict] | None:
     text = _text(Path(run["repo"]) / cfg.writeup) if run.get("repo") else None
     if text is None:
         return None
-    found, first = slots(text, cfg.slot_marker, cfg.part_heading, getattr(cfg, "slot_heading", "")), {}
+    found, first = read_slots(cfg, text), {}
     for t in reversed(turns):  # label -> the earliest exchange that filled it
         first.update(dict.fromkeys((t.get("slots") or {}).get("filled_this_turn") or [], t.get("exchange")))
     mine = {p: [s for s in found if s["part"] == p] for p in dict.fromkeys(s["part"] for s in found) if p is not None}

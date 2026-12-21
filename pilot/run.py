@@ -43,6 +43,9 @@ TERMINAL_PROMPT = ("Claude Code has closed. You are at your terminal's prompt, i
                    "now. To do something, run it in your terminal (your Bash tool); typing `claude` there starts "
                    "Claude Code again. Text you write outside a command goes nowhere.")
 TERMINAL_AGAIN = "You are still at your terminal; Claude Code is not running."
+TERMINAL_START = ("You are at your terminal's prompt, in {cwd}. Claude Code is not open. To do something, run it in "
+                  "your terminal (your Bash tool); typing `claude` there starts Claude Code. Text you write outside a "
+                  "command goes nowhere.")  # start_at_terminal
 STARTED_PROMPT = "Claude Code is open in {cwd}, in a new conversation. Type your message."
 RESUMED_PROMPT = "Claude Code reopened that conversation; its earlier messages are on your screen again. Type your message."
 PICKER_SCREEN = "Claude Code shows:\n\n{screen}"
@@ -158,6 +161,8 @@ class Config:
     # its paths must stay in the run's folders. Empty: no command ever leaves the sandbox.
     tell_date: bool = False  # tell the student today's real date, so a sheet's story date is not argued with
     template_updates: bool = True  # --from-run: the template's commits since the earlier run reach the upstream
+    start_at_terminal: bool = False  # the run begins at the student's terminal, Claude Code not open yet (restarts)
+    slots: str = ""  # the assignment's own writeup reader: a Python file in the assignment directory with slots(text)
     settings: dict = field(default_factory=dict)  # scenario settings with their defaults (strings)
     scenarios: dict = field(default_factory=dict)  # named presets, [scenarios.<name>] tables of settings
     personas: dict = field(default_factory=dict)  # [personas."<key pattern>"]: rubric, max_usd, max_turns for its runs
@@ -251,11 +256,21 @@ def load_config(assignment_dir) -> Config:
     if (vals["approve_servers"] or vals["restarts"]) and "local" not in vals["tutor_setting_sources"]:
         raise ConfigError("pilot.toml: approve_servers and restarts need \"local\" in tutor_setting_sources, since "
                           "the CLI keeps server approvals in .claude/settings.local.json")
-    if not any(s["part"] is not None for s in _slots((tpl / vals["writeup"]).read_text(encoding="utf-8"),
-                                                     vals["slot_marker"], vals["part_heading"], vals["slot_heading"])):
-        shape = "heading slot" if vals["slot_heading"] else f"**Label:** {vals['slot_marker']} slot"
+    if vals["start_at_terminal"] and not vals["restarts"]:
+        raise ConfigError("pilot.toml: start_at_terminal needs restarts = true (the student starts Claude Code)")
+    if vals["slots"] and not (adir / vals["slots"]).is_file():
+        raise ConfigError(f"pilot.toml: slots reader {adir / vals['slots']} does not exist")
+    cfg = Config(assignment_dir=adir, runs_dir=adir / "runs", **vals)
+    try:
+        found = _slots(cfg, (tpl / vals["writeup"]).read_text(encoding="utf-8"))
+    except Exception as e:  # the assignment's own reader
+        raise ConfigError(f"pilot.toml: slots reader {vals['slots']} failed on the template's writeup: "
+                          f"{type(e).__name__}: {e}") from e
+    if not any(s["part"] is not None for s in found):
+        shape = f"slot that {vals['slots']} reads" if vals["slots"] else "heading slot" if vals["slot_heading"] \
+            else f"**Label:** {vals['slot_marker']} slot"
         raise ConfigError(f"{tpl / vals['writeup']} has no {shape} under a part heading")
-    return Config(assignment_dir=adir, runs_dir=adir / "runs", **vals)
+    return cfg
 
 
 SECRETS: list[str] = []  # values never written to any record: each is replaced by REDACTED wherever it appears
@@ -770,20 +785,45 @@ def sandbox_settings(cfg, sb: dict, extra: dict | None = None) -> dict:
             "permissions": {"deny": rules}}
 
 
+def _merge(a, b):
+    """Settings `b` over settings `a`: tables are merged key by key, lists are joined, anything else is b's."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return {**a, **{k: _merge(a[k], v) if k in a else v for k, v in b.items()}}
+    return a + b if isinstance(a, list) and isinstance(b, list) else b
+
+
 def options(cfg: Config, sb: dict, persona: dict, actor: str, can_use_tool, stderr, hook=None, *, env=None,
-            resume=None, cwd=None, servers=None, extra_tools=(), prompt=None):
+            resume=None, cwd=None, servers=None, extra_tools=(), prompt=None, start=None):
     """The SDK options for one actor. `env` is added to the actor's environment; for the tutor, `resume` reopens
-    a session and `cwd` is where Claude Code was started; for the student, `servers` are in-process MCP servers
-    whose tools (`extra_tools`) are allowed, and `prompt` replaces the persona's system prompt."""
+    a session, `cwd` is where Claude Code was started and `start` holds the flags of the `claude` command the
+    student typed (terminal.start_flags), which go before pilot.toml's own; for the student, `servers` are
+    in-process MCP servers whose tools (`extra_tools`) are allowed, and `prompt` replaces the persona's system
+    prompt."""
     base = {"CLAUDE_CONFIG_DIR": str(sb["config_dirs"][actor])} if sb["config_dirs"][actor] else {}
     common = dict(cwd=str(cwd or sb["repo"]), permission_mode="default", can_use_tool=can_use_tool,
                   max_budget_usd=cfg.max_usd, stderr=stderr, **({"cli_path": str(sb["cli"])} if sb.get("cli") else {}))
     if actor == "tutor":  # Claude Code itself: its real prompt, the template's settings, every prompt to the callback
-        flags = {"settings": json.dumps(sb["sandbox"])} if sb.get("sandbox") else {}
+        start, here = start or {}, Path(common["cwd"])
+        settings = start.get("settings")  # --settings: a file, relative to where the command was typed, or JSON
+        if settings and sb.get("sandbox"):  # the command's settings, with the sandbox's over them
+            text = settings if settings.lstrip().startswith("{") else (here / settings).read_text(encoding="utf-8")
+            settings = json.dumps(_merge(json.loads(text), sb["sandbox"]))
+        elif sb.get("sandbox"):
+            settings = json.dumps(sb["sandbox"])
+        append = start.get("append-system-prompt") or ""
+        if start.get("append-system-prompt-file"):
+            append = (here / start["append-system-prompt-file"]).read_text(encoding="utf-8")
+        flags = {"settings": settings} if settings else {}
+        if start.get("plugin-dir"):
+            flags["plugins"] = [{"type": "local", "path": d} for d in start["plugin-dir"]]
+        if start.get("name"):
+            flags["extra_args"] = {"name": start["name"]}
         hooks = {"hooks": {"PreToolUse": [HookMatcher(matcher="Bash", hooks=[hook])]}} if hook else {}
-        return ClaudeAgentOptions(system_prompt={"type": "preset", "preset": "claude_code"}, **hooks,
-                                  setting_sources=list(cfg.tutor_setting_sources), include_hook_events=True,
-                                  model=cfg.tutor_model or None, effort=cfg.tutor_effort or None, resume=resume,
+        return ClaudeAgentOptions(system_prompt={"type": "preset", "preset": "claude_code",
+                                                 **({"append": append} if append else {})}, **hooks,
+                                  setting_sources=start.get("setting-sources") or list(cfg.tutor_setting_sources),
+                                  include_hook_events=True, model=start.get("model") or cfg.tutor_model or None,
+                                  effort=start.get("effort") or cfg.tutor_effort or None, resume=resume,
                                   env={**base, "TMPDIR": str(sb["workspace"] / "tmp"), **TUTOR_EXTRA_ENV,
                                        **(env or {})}, **flags, **common)
     tools = STUDENT_TOOLS + (["Bash"] if cfg.student_bash else [])
@@ -947,17 +987,21 @@ def fabrication(text: str, tutor_text: str) -> str | None:
     return "c" if text.count(LEAVES) > 1 or (at and any(line.strip() for line in lines[at[0] + 1:])) else None
 
 
-def _slots(text: str, marker: str, part_heading: str, slot_heading: str = "") -> list[dict]:
+def _slots(cfg, text: str) -> list[dict]:
+    """The writeup's slots (facts.read_slots). An error in the assignment's own reader (`slots`) is raised."""
     try:
         from . import facts
-        return facts.slots(text, marker, part_heading, slot_heading)
+        return facts.read_slots(cfg, text)
     except Exception:  # facts.py missing or broken: the same rule, locally
+        if cfg.slots:
+            raise
         part, out = None, []
         for line in text.splitlines():
-            if m := re.match(part_heading, line):
+            if m := re.match(cfg.part_heading, line):
                 part = int(m.group(1))
             elif m := re.match(r"^\*\*(.+?):\*\*(.*)$", line.strip()):
-                out.append({"label": m.group(1).strip(), "part": part, "blank": m.group(2).strip() in (marker, "")})
+                out.append({"label": m.group(1).strip(), "part": part,
+                            "blank": m.group(2).strip() in (cfg.slot_marker, "")})
         return out
 
 
@@ -970,9 +1014,8 @@ def snapshot(repo: Path, prev: dict | None, cfg: Config) -> tuple[dict, dict]:
             files[f] = ((st := (repo / f).lstat()).st_size, st.st_mtime_ns)
     head = _git(repo, "rev-parse", "--short", "HEAD", check=False).strip() or None
     try:
-        slots = _slots((repo / cfg.writeup).read_text(encoding="utf-8"), cfg.slot_marker, cfg.part_heading,
-                       cfg.slot_heading)
-    except OSError:
+        slots = _slots(cfg, (repo / cfg.writeup).read_text(encoding="utf-8"))
+    except Exception:  # the writeup is gone, or the assignment's own reader failed on what the student wrote
         slots = []
     now = {"files": files, "head": head, "slots": slots}
     if prev is None:
@@ -1028,6 +1071,13 @@ class _Log:
 
     def close(self) -> None:
         self.f.close()
+
+
+def saved_session(config_dir, session_id: str) -> bool:
+    """Claude Code has a saved conversation with this id in `config_dir`: one this run did not start itself, such
+    as a conversation of the earlier sitting that --from-run copied."""
+    return bool(config_dir and re.fullmatch(r"[0-9a-fA-F-]{8,}", session_id)
+                and any(Path(config_dir, "projects").glob(f"*/{session_id}.jsonl")))
 
 
 def session_instructions(config_dir, session_ids) -> list[dict]:
@@ -1266,12 +1316,12 @@ async def _drive(cfg: Config, persona: dict, sb: dict, stripped: list[str], limi
             cfg, sb, persona, "student", student_tool, lambda s: log.write(f"[student] {s}\n"), student_hook,
             env=student_env, servers=servers, extra_tools=extra, prompt=prompt))
 
-    def new_tutor(resume=None, path=None, cwd=None) -> ClaudeSDKClient:
+    def new_tutor(resume=None, path=None, cwd=None, start=None) -> ClaudeSDKClient:
         state["tutor_fresh"] = True  # the next tutor turn keeps its init details (servers and tools at start)
         env = {**tutor_env, **({"PATH": path} if path else {})}
         opts = options(cfg, sb, persona, "tutor", tutor_tool, lambda s: log.write(f"[tutor] {s}\n"),
                        tutor_hook if sb.get("sandbox") and cfg.sandbox_retry else None, env=env, resume=resume,
-                       cwd=cwd)
+                       cwd=cwd, start=start)
         return make_tutor(opts) if make_tutor else ClaudeSDKClient(opts)
 
     def with_notices(text: str) -> str:
@@ -1386,14 +1436,19 @@ async def _drive(cfg: Config, persona: dict, sb: dict, stripped: list[str], limi
             return
         await student.connect()
         prev, _ = snapshot(repo, None, cfg)
-        if stopped := await approve(1, first=True):
-            ended_by = stopped["stop"]
-            return
-        tutor, tutor_cwd = new_tutor(), str(repo)
-        await tutor.connect()
-        await run_session(1, None, str(repo))
-        message, typed, exchange = FIRST_PROMPT, None, 0
-        launch = None  # Claude Code started from the terminal, its conversation not chosen yet: {"path", "cwd"}
+        message, typed, exchange, tutor_cwd = FIRST_PROMPT, None, 0, str(repo)
+        first_start = cfg.start_at_terminal  # Claude Code has not been started yet: the student does it
+        if first_start:
+            message = TERMINAL_START.format(cwd=repo)
+        else:
+            if stopped := await approve(1, first=True):
+                ended_by = stopped["stop"]
+                return
+            tutor = new_tutor()
+            await tutor.connect()
+            await run_session(1, None, str(repo))
+        # Claude Code started from the terminal, its conversation not chosen yet: {"path", "cwd", "flags"}
+        launch = None
         while True:
             await state["sides_done"].wait()  # a side turn still running finishes before the next student turn
             if typed is None and state["typed"] and (tutor or launch):  # typed after the reply ended: it goes next
@@ -1426,23 +1481,26 @@ async def _drive(cfg: Config, persona: dict, sb: dict, stripped: list[str], limi
                         continue
                     cwd, mode = event["cwd"] or str(repo), event["mode"]
                     run["restarts"].append({"exchange": exchange, "type": "start", "cwd": cwd, "mode": mode})
-                    if stopped := await approve(exchange, first=False):
+                    if stopped := await approve(exchange, first=first_start):
                         ended_by = stopped["stop"]
                         break
-                    launch = {"path": started.get("path"), "cwd": cwd}
+                    first_start, flags = False, terminal.start_flags(event["args"])
+                    launch = {"path": started.get("path"), "cwd": cwd, "flags": flags}
                     mine = [x for x in known.values() if x["cwd"] == cwd]
                     resume = (max(mine, key=lambda x: x["last"])["id"] if mine else None) if mode == "continue" \
-                        else mode[7:] if mode.startswith("resume:") and mode[7:] in known else None
+                        else mode[7:] if mode.startswith("resume:") and (
+                            mode[7:] in known or saved_session(sb["config_dirs"]["tutor"], mode[7:])) else None
                     if mode == "picker" or (mode.startswith("resume:") and not resume):
                         resume, stopped = await pick(exchange, cwd)
                         if stopped:
                             ended_by = stopped["stop"]
                             break
                     if resume:
-                        tutor, tutor_cwd, launch = new_tutor(resume=resume, path=launch["path"], cwd=cwd), cwd, None
+                        tutor, tutor_cwd, launch = new_tutor(resume=resume, path=launch["path"], cwd=cwd,
+                                                             start=flags), cwd, None
                         await tutor.connect()
                         await run_session(exchange, resume, cwd)
-                    typed = turn["text"].strip() or None
+                    typed = flags.get("prompt") or turn["text"].strip() or None  # the command's own first message
                     if typed is None:
                         message = (RESUMED_PROMPT if resume else STARTED_PROMPT).format(cwd=cwd)
                         continue
@@ -1473,7 +1531,8 @@ async def _drive(cfg: Config, persona: dict, sb: dict, stripped: list[str], limi
                 message = RESUMED_PROMPT if picked else STARTED_PROMPT.format(cwd=here)
                 continue
             if launch:  # the first message after a start: a new conversation
-                tutor, tutor_cwd = new_tutor(path=launch["path"], cwd=launch["cwd"]), launch["cwd"]
+                tutor, tutor_cwd = new_tutor(path=launch["path"], cwd=launch["cwd"],
+                                             start=launch.get("flags")), launch["cwd"]
                 launch = None
                 await tutor.connect()
                 await run_session(exchange, None, tutor_cwd)

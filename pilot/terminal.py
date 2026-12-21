@@ -154,6 +154,11 @@ if args and args[0] in {passthrough!r}:
 if args and not args[0].startswith("-"):
     print(f"claude: {{args[0]}} is not available right now.", file=sys.stderr)
     sys.exit(1)
+for flag, what in (("--settings", "Settings"), ("--append-system-prompt-file", "Append system prompt")):
+    value = args[args.index(flag) + 1] if flag in args[:-1] else ""  # the CLI's own two messages
+    if value and not value.lstrip().startswith("{{") and not os.path.isfile(value):
+        print(f"Error: {{what}} file not found: {{value}}", file=sys.stderr)
+        sys.exit(1)
 request = {{"cwd": os.getcwd(), "args": args, "path": path, "time": time.time()}}
 tmp = os.path.join(STATE, "start.tmp")
 with open(tmp, "w", encoding="utf-8") as f:
@@ -172,7 +177,8 @@ print("Claude Code " + VERSION + " is open in this window.")
 def write_stand_in(folder: Path, *, python: str, claude: str, config_dir: str, version: str) -> Path:
     """The `claude` the student's terminal runs. `claude mcp ...` and --version/--help go to the real CLI with the
     tutor's settings folder; any other subcommand is refused; a bare `claude` (with flags such as --resume) writes
-    a start request to `folder/state/start.json` for the run loop and prints the welcome box."""
+    a start request to `folder/state/start.json` for the run loop and prints the welcome box. A --settings or
+    --append-system-prompt-file that names a missing file ends with the CLI's own error and starts nothing."""
     state = Path(folder) / "state"
     state.mkdir(parents=True, exist_ok=True)
     script = Path(folder) / "bin" / "claude"
@@ -192,6 +198,39 @@ def take_start(folder: Path) -> dict | None:
         return None
     path.rename(path.with_name(f"start-{time.time_ns()}.json"))  # kept for the record
     return data if isinstance(data, dict) else None
+
+
+# The flags of a `claude` command line that the run loop applies to the Claude Code it starts. Each takes one value,
+# written `--flag value` or `--flag=value`. Every other flag stays in the record of the command and is not applied.
+START_FLAGS = {"-n": "name", "--name": "name", "--model": "model", "--effort": "effort",
+               "--setting-sources": "setting-sources", "--settings": "settings",
+               "--append-system-prompt": "append-system-prompt",
+               "--append-system-prompt-file": "append-system-prompt-file", "--plugin-dir": "plugin-dir"}
+OTHER_VALUE_FLAGS = ("-r", "--resume", "--session-id", "--permission-mode", "--add-dir")  # their value is no prompt
+
+
+def start_flags(args: list[str]) -> dict:
+    """What a `claude` command line asks of the session it starts: the value of each flag in START_FLAGS, keyed by
+    the flag's long name without its dashes (a list for --plugin-dir, which may repeat, and for --setting-sources),
+    and `prompt`: a last argument that is neither a flag nor a flag's value, which Claude Code sends as the first
+    message."""
+    out, i = {}, 0
+    while i < len(args):
+        flag, eq, value = args[i].partition("=")
+        if flag in START_FLAGS or flag in OTHER_VALUE_FLAGS:
+            if not eq and i + 1 < len(args) and not args[i + 1].startswith("-"):
+                i, value = i + 1, args[i + 1]
+            key = START_FLAGS.get(flag)
+            if key == "plugin-dir" and value:
+                out.setdefault(key, []).append(value)
+            elif key == "setting-sources":
+                out[key] = [s for s in value.split(",") if s]
+            elif key and value:
+                out[key] = value
+        elif i == len(args) - 1 and not args[i].startswith("-"):
+            out["prompt"] = args[i]
+        i += 1
+    return out
 
 
 def start_mode(args: list[str]) -> str:

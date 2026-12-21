@@ -92,6 +92,8 @@ To check a machine end to end: `uv run pilot run tests/toy jordan` (Haiku on bot
 | `run_path` | `[]` | the folders after `~/.local/bin` on the actors' PATH instead of the host's PATH |
 | `approve_servers` | `[]` | `.mcp.json` servers whose start-up question the student answers before the first message and at each start while undecided (needs `"local"` in `tutor_setting_sources`) |
 | `restarts` | false | the student may `/exit`; they are then at their terminal, where `claude` (a stand-in) starts Claude Code again and `/resume` reopens a conversation |
+| `start_at_terminal` | false | the run begins at the student's terminal with Claude Code not open; the student starts it with a `claude` command, as after `/exit` (needs `restarts`) |
+| `slots` | `""` | the assignment's own writeup reader, a Python file in the assignment directory with `slots(text)`; it replaces the built-in reader for a writeup whose answers that reader cannot find (answers on quoted lines, table cells) |
 | `world` | `""` | the assignment's world module (`pilot/world.py` documents it), relative to the assignment directory |
 | `tutor_sandbox` | false | Claude Code's own sandbox for the tutor's commands (macOS Seatbelt), set through the SDK's settings option, never in the repository: no command may read any home folder or another run; this run's workspace, home and settings folders and the shared caches stay readable and writable; network and local servers stay open; nothing is auto-approved, so permission prompts are unchanged. git commands run outside it (the sandbox never lets a command write `.git/config`, which `git remote` needs); reads outside the run still fail for them. The Read, Edit and Write tools get the same limits as deny rules. A refused read shows as "Operation not permitted" or "denied by sandbox". Needs `run_home` |
 | `tell_date` | false | tell the student today's real date, so a sheet's story date does not contradict the tutor's clock |
@@ -195,6 +197,25 @@ next turns are at their terminal: their Bash, with a `claude` stand-in first on 
 `claude -c`) starts Claude Code again with the PATH that terminal had. The first thing typed then picks the
 conversation: `/resume` shows a picker of the earlier conversations started in that folder and reopens the one
 picked (the SDK's resume); anything else starts a new one. A resumed CLI starts its MCP servers again.
+
+The flags of the `claude` command the student types are applied to the session it starts: `-n`/`--name`,
+`--model`, `--effort`, `--setting-sources`, `--settings` (a file, read from the folder the command was typed in,
+or JSON; with `tutor_sandbox` it is merged with the sandbox's settings), `--append-system-prompt`,
+`--append-system-prompt-file` and `--plugin-dir`. Where a flag is given it goes before `tutor_model`,
+`tutor_effort` and `tutor_setting_sources`. A last argument that is not a flag is the session's first message
+(`claude --model opus "Start step 2."`), as in Claude Code; text the student writes beside such a command is not
+sent. Every other flag is recorded with the command (the turn's `event.args`) and not applied. `--resume <id>`
+reopens that conversation, including one saved by an earlier sitting that `--from-run` copied. A command that
+names a missing `--settings` or `--append-system-prompt-file` file prints the CLI's own error and starts nothing.
+
+With `start_at_terminal`, no Claude Code is open when the run begins: the student's first turn is at their
+terminal, and the first `claude` command starts the first session. Use it for an assignment whose own page or
+instructions give the student the command for each step.
+
+With `slots`, the run's writeup measurements (`slots` on each turn, `parts` in `facts.json`, the template check
+in `pilot run`) come from the assignment's own reader instead of the built-in one. The file defines
+`slots(text)`, which takes the writeup's text and returns a list of `{"label": str, "part": int or None,
+"blank": bool}`, one for each answer. `part_heading`, `slot_marker` and `slot_heading` are then not used.
 
 With `approve_servers`, the student sees Claude Code's question for a new project server (CLI 2.1.281's wording;
 the third option, "Continue without using this MCP server", is highlighted, so Enter declines) and the answer is
